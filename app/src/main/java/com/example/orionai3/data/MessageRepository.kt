@@ -30,6 +30,11 @@ class MessageRepository(context: Context) {
         loadConversationHistory()
     }
 
+    fun clearMessages() {
+        _messages.value = emptyList()
+        saveMessages()
+    }
+
     fun addMessage(message: Message) {
         val currentMessages = _messages.value.toMutableList()
         currentMessages.add(message)
@@ -37,9 +42,21 @@ class MessageRepository(context: Context) {
         saveMessages()
     }
 
-    fun clearCurrentMessages() {
-        _messages.value = emptyList()
-        saveMessages()
+    fun startNewConversation() {
+        // Save current conversation if it has messages
+        if (_messages.value.isNotEmpty()) {
+            saveCurrentConversationAsSession()
+        }
+        // Clear current messages for new conversation
+        clearMessages()
+    }
+
+    fun loadConversation(sessionId: String) {
+        loadConversationSession(sessionId)
+    }
+
+    fun deleteConversation(sessionId: String) {
+        deleteConversationSession(sessionId)
     }
 
     fun saveCurrentConversationAsSession(title: String? = null) {

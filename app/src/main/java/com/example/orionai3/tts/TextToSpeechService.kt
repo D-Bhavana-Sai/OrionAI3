@@ -399,13 +399,28 @@ class TextToSpeechService(private val context: Context) {
     }
 
     /**
-     * Speak user message (for accessibility)
+     * Toggle TTS enabled/disabled state
      */
-    fun speakUserMessage(message: String) {
-        if (!_isEnabled.value) return
+    fun toggle() {
+        setEnabled(!_isEnabled.value)
+    }
 
-        Log.d(TAG, "Speaking user message: \"$message\"")
-        speak(message, isAIResponse = false)
+    /**
+     * Get current TTS enabled state
+     */
+    fun isTTSEnabled(): Boolean {
+        return _isEnabled.value
+    }
+
+    /**
+     * Release TTS resources
+     */
+    fun release() {
+        stop()
+        textToSpeech?.shutdown()
+        textToSpeech = null
+        isInitialized = false
+        Log.d(TAG, "🔄 TTS resources released")
     }
 
     /**

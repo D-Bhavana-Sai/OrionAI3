@@ -19,9 +19,13 @@ import com.example.orionai3.rag.RAGResult
 import com.example.orionai3.rag.IngestionResult
 import com.example.orionai3.rag.ChatMessage
 import com.example.orionai3.rag.SourceReference
+import com.example.orionai3.vision.ImageLabelerService
+import com.example.orionai3.vision.ImageTextService
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.Dispatchers
 import retrofit2.HttpException
 import java.util.Date
 import java.text.SimpleDateFormat
@@ -42,6 +46,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private val speechToTextService = SimpleSpeechToTextService(application)
     private val textToSpeechService = TextToSpeechService(application)
     private val filePickerService = FilePickerService(application)
+
+    // ML Kit image labeler (on-device fallback)
+    private val imageLabelerService = ImageLabelerService(application)
+    private val imageTextService = ImageTextService(application)
 
     // RAG service initialization - now using Gemini AI
     private val ragService = RAGService(
@@ -80,15 +88,13 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
      * Safely get Gemini API key
      */
     private fun getGeminiApiKey(): String {
-        return try {
-            // Try to get from BuildConfig if available, otherwise return placeholder
-            val buildConfigClass = Class.forName("com.example.orionai3.BuildConfig")
-            val field = buildConfigClass.getDeclaredField("GEMINI_API_KEY")
-            field.get(null) as? String ?: "your_gemini_api_key_here"
-        } catch (e: Exception) {
-            Log.w("ChatViewModel", "Could not load API key from BuildConfig, using placeholder", e)
-            "your_gemini_api_key_here" // Placeholder - replace with your actual key
+        // Prefer the generated BuildConfig field (app/build/generated/.../BuildConfig.java)
+        val key = BuildConfig.GEMINI_API_KEY
+        if (key.isBlank() || key == "your_gemini_api_key_here") {
+            Log.w("ChatViewModel", "GEMINI_API_KEY is not configured in BuildConfig or uses placeholder")
+            return "your_gemini_api_key_here"
         }
+        return key
     }
 
     init {
@@ -186,51 +192,19 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
         viewModelScope.launch {
             try {
-                // Use RAG service directly instead of RetrofitClient
-                // Convert messages to ChatMessage format for RAG
-                val conversationHistory = messages.takeLast(10).map { message ->
-                    ChatMessage(
-                        role = if (message.isFromUser) "user" else "assistant",
-                        content = message.text
-                    )
-                }.dropLast(1) // Remove the current user message
-
-                // Use RAG for answer generation
-                val ragResult = ragService.generateAnswer(
-                    query = userInput,
-                    conversationHistory = conversationHistory,
-                    topK = 4,
-                    useMMR = true
-                )
-
-                when (ragResult) {
-                    is RAGResult.Success -> {
-                        val botMessage = Message(
-                            text = ragResult.answer,
-                            isFromUser = false,
-                            sources = ragResult.sources,
-                            hasContext = ragResult.hasContext
-                        )
-                        addMessage(botMessage)
-
-                        // Show sources if available
-                        if (ragResult.sources.isNotEmpty()) {
-                            val sourcesText = "📄 Sources: ${ragResult.sources.joinToString(", ") { it.fileName }}"
-                            val sourcesMessage = Message(sourcesText, isFromUser = false)
-                            addMessage(sourcesMessage)
-                        }
-
-                        // Speak the response if TTS is enabled
-                        if (textToSpeechService.isEnabled.value) {
-                            textToSpeechService.speakAIResponse(ragResult.answer)
-                        }
-                    }
-                    is RAGResult.Error -> {
-                        val errorMessage = Message("❌ Failed to generate response: ${ragResult.message}", isFromUser = false)
-                        addMessage(errorMessage)
-                    }
+                // Check if there are any image files selected
+                val currentFiles = selectedFiles.value
+                val imageFiles = currentFiles.filter { file ->
+                    file.mimeType.startsWith("image/")
                 }
 
+                if (imageFiles.isNotEmpty()) {
+                    // Handle image queries directly with Gemini Vision API
+                    handleImageQuery(userInput, imageFiles)
+                } else {
+                    // Use RAG service for text-based queries
+                    handleTextQuery(userInput)
+                }
             } catch (e: Exception) {
                 Log.e("ChatViewModel", "API call failed", e)
                 val errorMessage = when (e) {
@@ -255,6 +229,251 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             } finally {
                 isLoading.value = false
             }
+        }
+    }
+
+    /**
+     * Handle text-based queries using RAG
+     */
+    private suspend fun handleTextQuery(userInput: String) {
+        // Convert messages to ChatMessage format for RAG
+        val conversationHistory = messages.takeLast(10).map { message ->
+            ChatMessage(
+                role = if (message.isFromUser) "user" else "assistant",
+                content = message.text
+            )
+        }.dropLast(1) // Remove the current user message
+
+        // Use RAG for answer generation
+        val ragResult = ragService.generateAnswer(
+            query = userInput,
+            conversationHistory = conversationHistory,
+            topK = 4,
+            useMMR = true
+        )
+
+        when (ragResult) {
+            is RAGResult.Success -> {
+                val botMessage = Message(
+                    text = ragResult.answer,
+                    isFromUser = false,
+                    sources = ragResult.sources,
+                    hasContext = ragResult.hasContext
+                )
+                addMessage(botMessage)
+
+                // Show sources if available
+                if (ragResult.sources.isNotEmpty()) {
+                    val sourcesText = "📄 Sources: ${ragResult.sources.joinToString(", ") { it.fileName }}"
+                    val sourcesMessage = Message(sourcesText, isFromUser = false)
+                    addMessage(sourcesMessage)
+                }
+
+                // Speak the response if TTS is enabled
+                if (textToSpeechService.isEnabled.value) {
+                    textToSpeechService.speakAIResponse(ragResult.answer)
+                }
+            }
+            is RAGResult.Error -> {
+                val errorMessage = Message("❌ Failed to generate response: ${ragResult.message}", isFromUser = false)
+                addMessage(errorMessage)
+            }
+        }
+    }
+
+    /**
+     * Handle image-based queries directly with Gemini Vision API
+     */
+    private suspend fun handleImageQuery(userInput: String, imageFiles: List<SelectedFile>) {
+        try {
+            val apiKey = getGeminiApiKey()
+
+            if (apiKey == "your_gemini_api_key_here") {
+                val errorMessage = Message("❌ Please configure your Gemini API key to use image analysis", isFromUser = false)
+                addMessage(errorMessage)
+                return
+            }
+
+            // Log the API key for debugging (first few characters only)
+            Log.d("ChatViewModel", "Using API key: ${apiKey.take(10)}...")
+
+            // Process the first image (you can extend this to handle multiple images)
+            val imageFile = imageFiles.first()
+            val imageData = encodeImageToBase64(imageFile)
+
+            if (imageData == null) {
+                val errorMessage = Message("❌ Failed to process image. Please try another image.", isFromUser = false)
+                addMessage(errorMessage)
+                return
+            }
+
+            Log.d("ChatViewModel", "Image encoded successfully, size: ${imageData.length} characters")
+
+            // Create parts for the request (image + text)
+            val parts = listOf(
+                Part(text = userInput),
+                Part(inlineData = InlineData(
+                    mimeType = imageFile.mimeType,
+                    data = imageData
+                ))
+            )
+
+            val request = GeminiRequest(
+                contents = listOf(Content(parts = parts))
+            )
+
+            Log.d("ChatViewModel", "Starting image analysis request...")
+
+            // Call Gemini API directly for vision with retry logic
+            var response: GeminiResponse? = null
+            var lastException: Exception? = null
+
+            // Try up to 5 times with different approaches
+            for (attempt in 1..5) {
+                try {
+                    Log.d("ChatViewModel", "Image API attempt $attempt/5")
+
+                    // Add a small delay before each attempt except the first
+                    if (attempt > 1) {
+                        delay((1000L * attempt)) // Progressive delay
+                        Log.d("ChatViewModel", "Waited ${1000 * attempt}ms before retry")
+                    }
+
+                    response = when (attempt) {
+                        1, 3, 5 -> {
+                            Log.d("ChatViewModel", "Trying gemini-2.5-flash model")
+                            RetrofitClient.instance.generateContent(apiKey, request)
+                        }
+                        else -> {
+                            Log.d("ChatViewModel", "Trying gemini-1.5-pro model")
+                            RetrofitClient.instance.generateContentWithVision(apiKey, request)
+                        }
+                    }
+
+                    Log.d("ChatViewModel", "API call successful on attempt $attempt")
+                    break // Success, exit retry loop
+
+                } catch (e: Exception) {
+                    Log.w("ChatViewModel", "Image API attempt $attempt failed: ${e.javaClass.simpleName}: ${e.message}")
+                    lastException = e
+
+                    // Don't delay after the last attempt
+                    if (attempt == 5) {
+                        Log.e("ChatViewModel", "All retry attempts failed")
+                    }
+                }
+            }
+
+            if (response?.candidates?.isNotEmpty() == true) {
+                val responseText = response.candidates.first().content.parts
+                    .mapNotNull { it.text }
+                    .joinToString(" ")
+
+                if (responseText.isNotBlank()) {
+                    Log.d("ChatViewModel", "Received valid response: ${responseText.take(100)}...")
+                    val botMessage = Message(responseText, isFromUser = false)
+                    addMessage(botMessage)
+
+                    // Speak the response if TTS is enabled
+                    if (textToSpeechService.isEnabled.value) {
+                        textToSpeechService.speakAIResponse(responseText)
+                    }
+
+                    // Clear the selected image files after successful processing
+                    filePickerService.clearFiles()
+                } else {
+                    Log.w("ChatViewModel", "Empty response received from API")
+                    val errorMessage = Message("❌ No response generated for the image", isFromUser = false)
+                    addMessage(errorMessage)
+                }
+            } else {
+                Log.e("ChatViewModel", "No valid response after all attempts. Last exception: ${lastException?.message}")
+                // Handle the case where all attempts failed
+                // Try ML Kit on-device fallback for DNS/connection errors
+                if (lastException is java.net.UnknownHostException || lastException is java.net.ConnectException) {
+                    try {
+                        Log.d("ChatViewModel", "Attempting on-device image labeling fallback")
+                        val labels = imageLabelerService.labelImage(imageFile.uri, maxLabels = 5)
+                        if (labels.isNotEmpty()) {
+                            val labelText = labels.joinToString(", ") { (text, conf) -> "${'$'}{text} (${String.format("%.0f", conf * 100)}%)" }
+                            val fallbackText = "🔎 (Offline) I think this image contains: ${labelText}."
+                            addMessage(Message(fallbackText, isFromUser = false))
+                            // Speak fallback if TTS enabled
+                            if (textToSpeechService.isEnabled.value) {
+                                textToSpeechService.speakAIResponse(fallbackText)
+                            }
+                            // Do not show network error if fallback worked
+                            return
+                        } else {
+                            Log.w("ChatViewModel", "ML Kit returned no labels")
+                            // Try OCR text extraction as a second fallback
+                            try {
+                                Log.d("ChatViewModel", "Attempting on-device OCR fallback")
+                                val ocrText = imageTextService.recognizeText(imageFile.uri)
+                                if (!ocrText.isNullOrBlank()) {
+                                    val ocrMessage = "🔎 (Offline OCR) I read the following text from the image:\n${ocrText.take(1000)}"
+                                    addMessage(Message(ocrMessage, isFromUser = false))
+                                    if (textToSpeechService.isEnabled.value) {
+                                        textToSpeechService.speakAIResponse(ocrMessage)
+                                    }
+                                    return
+                                } else {
+                                    Log.w("ChatViewModel", "OCR returned no text")
+                                }
+                            } catch (ocrErr: Exception) {
+                                Log.w("ChatViewModel", "OCR failed: ${ocrErr.message}")
+                            }
+                        }
+                    } catch (mlErr: Exception) {
+                        Log.w("ChatViewModel", "ML Kit labeling failed: ${mlErr.message}")
+                    }
+                }
+
+                val errorMessage = when (lastException) {
+                    is java.net.UnknownHostException -> {
+                        "❌ DNS Error: Cannot find Gemini AI servers. This might be a network configuration issue.\n\nTry:\n• Restart your app\n• Check if other apps can access the internet\n• Try switching between WiFi/Mobile data"
+                    }
+                    is java.net.SocketTimeoutException -> {
+                        "❌ Timeout: The server took too long to respond.\n\nTry:\n• Check your internet speed\n• Try again in a moment"
+                    }
+                    is retrofit2.HttpException -> {
+                        when (lastException.code()) {
+                            400 -> "❌ Bad request: There might be an issue with the image format.\n\nTry:\n• Use a different image format (JPG/PNG)\n• Ensure image is not corrupted"
+                            401 -> "❌ Authentication failed: API key issue.\n\nCheck:\n• API key is correct\n• API key has proper permissions"
+                            403 -> "❌ Access denied: Your API key may not have permission for image analysis.\n\nCheck:\n• Enable Gemini API in Google Cloud Console\n• Verify billing is enabled"
+                            429 -> "❌ Rate limit exceeded: Too many requests.\n\nTry:\n• Wait a few minutes\n• Reduce request frequency"
+                            500, 502, 503 -> "❌ Google server error: Temporary issue on Google's side.\n\nTry:\n• Wait a few minutes and try again"
+                            else -> "❌ HTTP Error ${lastException.code()}: ${lastException.message()}"
+                        }
+                    }
+                    is java.net.ConnectException -> {
+                        "❌ Connection failed: Cannot connect to Google servers.\n\nTry:\n• Check your internet connection\n• Try switching networks\n• Restart the app"
+                    }
+                    else -> "❌ Network error: ${lastException?.message ?: "Unknown error"}\n\nTry:\n• Check your internet connection\n• Restart the app"
+                }
+                addMessage(Message(errorMessage, isFromUser = false))
+            }
+
+        } catch (e: Exception) {
+            Log.e("ChatViewModel", "Unexpected error in image query", e)
+            val errorMessage = "❌ Unexpected error: ${e.message}\n\nPlease try:\n• Restarting the app\n• Checking your internet connection\n• Using a different image"
+            addMessage(Message(errorMessage, isFromUser = false))
+        }
+    }
+
+    /**
+     * Encode image file to Base64
+     */
+    private suspend fun encodeImageToBase64(imageFile: SelectedFile): String? = withContext(Dispatchers.IO) {
+        try {
+            val context = getApplication<Application>()
+            context.contentResolver.openInputStream(imageFile.uri)?.use { inputStream ->
+                val bytes = inputStream.readBytes()
+                android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
+            }
+        } catch (e: Exception) {
+            Log.e("ChatViewModel", "Failed to encode image to Base64", e)
+            null
         }
     }
 
@@ -388,36 +607,37 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun updateRAGStats() {
         viewModelScope.launch {
-            while (true) {
-                delay(10000) // Update every 10 seconds
-                try {
-                    val stats = ragService.getStats()
-                    ragStats.value = stats
-                } catch (e: Exception) {
-                    Log.e("ChatViewModel", "Failed to fetch RAG stats", e)
-                }
+            try {
+                val stats = ragService.getStats()
+                ragStats.value = stats
+            } catch (e: Exception) {
+                Log.e("ChatViewModel", "Failed to fetch RAG stats", e)
             }
         }
     }
 
-    /**
-     * Add message to repository and update local list
-     */
     private fun addMessage(message: Message) {
-        messageRepository.addMessage(message)
+        messages.add(message)
+        // Save to repository
+        viewModelScope.launch {
+            messageRepository.addMessage(message)
+        }
+    }
+
+    fun clearMessages() {
+        messages.clear()
+        viewModelScope.launch {
+            messageRepository.clearMessages()
+        }
     }
 
     // Speech-to-Text methods
-    fun startVoiceInput() {
+    fun startListening() {
         speechToTextService.startListening()
     }
 
-    fun stopVoiceInput() {
+    fun stopListening() {
         speechToTextService.stopListening()
-    }
-
-    fun cancelVoiceInput() {
-        speechToTextService.cancelListening()
     }
 
     fun clearSpeechError() {
@@ -425,100 +645,85 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // Text-to-Speech methods
-    fun speak(text: String) {
-        textToSpeechService.speak(text)
-    }
-
-    fun speakAIResponse(text: String) {
-        if (textToSpeechService.isEnabled.value) {
-            try {
-                Log.d("ChatViewModel", "🔊 Manually speaking AI response: \"${text.take(50)}...\"")
-                textToSpeechService.speakAIResponse(text)
-            } catch (e: Exception) {
-                Log.e("ChatViewModel", "Failed to speak AI response manually", e)
-            }
-        }
+    fun toggleTTS() {
+        textToSpeechService.toggle()
     }
 
     fun stopSpeaking() {
         textToSpeechService.stop()
     }
 
-    fun setSpeechRate(rate: Float) {
-        textToSpeechService.setSpeechRate(rate)
-    }
-
-    fun setPitch(pitch: Float) {
-        textToSpeechService.setPitch(pitch)
-    }
-
-    fun toggleTTS(enabled: Boolean) {
-        textToSpeechService.setEnabled(enabled)
-    }
-
-    fun isTTSEnabled(): Boolean {
-        return textToSpeechService.isEnabled.value
-    }
-
-    fun isSpeaking(): Boolean {
-        return textToSpeechService.isSpeaking()
-    }
-
     // File picker methods
-    fun createFilePickerIntent() = filePickerService.createFilePickerIntent()
-
-    fun processSelectedFiles(uri: android.net.Uri) {
-        viewModelScope.launch {
-            filePickerService.processSelectedFiles(listOf(uri))
-        }
+    fun selectFiles() {
+        filePickerService.openFilePicker()
     }
 
-    fun processMultipleFiles(uris: List<android.net.Uri>) {
-        viewModelScope.launch {
-            filePickerService.processSelectedFiles(uris)
-        }
-    }
-
-    fun removeFile(uri: android.net.Uri) {
-        filePickerService.removeFile(uri)
+    fun removeFile(fileUri: android.net.Uri) {
+        filePickerService.removeFile(fileUri)
     }
 
     fun clearFiles() {
         filePickerService.clearFiles()
     }
 
-    fun clearFilePickerError() {
-        filePickerService.clearError()
-    }
-
-    fun hasSelectedFiles(): Boolean {
-        return selectedFiles.value.isNotEmpty()
-    }
-
+    // Additional methods called from MainActivity
     fun startNewConversation() {
-        // Save current conversation if it has messages
-        if (messages.isNotEmpty()) {
-            messageRepository.saveCurrentConversationAsSession()
-        }
-        // Clear current messages
-        messageRepository.clearCurrentMessages()
+        messageRepository.startNewConversation()
+    }
+
+    fun isTTSEnabled(): Boolean {
+        return textToSpeechService.isTTSEnabled()
+    }
+
+    fun isSpeaking(): Boolean {
+        return textToSpeechService.isSpeaking()
     }
 
     fun loadConversation(sessionId: String) {
-        // Save current conversation before loading another
-        if (messages.isNotEmpty()) {
-            messageRepository.saveCurrentConversationAsSession()
-        }
-        messageRepository.loadConversationSession(sessionId)
+        messageRepository.loadConversation(sessionId)
     }
 
     fun deleteConversation(sessionId: String) {
-        messageRepository.deleteConversationSession(sessionId)
+        messageRepository.deleteConversation(sessionId)
+    }
+
+    fun processMultipleFiles(uris: List<android.net.Uri>) {
+        viewModelScope.launch {
+            filePickerService.processMultipleFiles(uris)
+        }
+    }
+
+    fun clearFilePickerError() {
+        filePickerService.clearFilePickerError()
+    }
+
+    fun hasSelectedFiles(): Boolean {
+        return filePickerService.hasSelectedFiles()
+    }
+
+    fun createFilePickerIntent(): android.content.Intent {
+        return filePickerService.createFilePickerIntent()
+    }
+
+    fun cancelVoiceInput() {
+        speechToTextService.cancelVoiceInput()
+    }
+
+    fun stopVoiceInput() {
+        speechToTextService.stopVoiceInput()
+    }
+
+    fun getFilesContextForAI(): String {
+        return filePickerService.getFilesContextForAI()
+    }
+
+    fun speakAIResponse(text: String) {
+        textToSpeechService.speakAIResponse(text)
     }
 
     override fun onCleared() {
         super.onCleared()
-        textToSpeechService.destroy()
-        ragService.cleanup()
+        textToSpeechService.release()
+        speechToTextService.release()
     }
 }

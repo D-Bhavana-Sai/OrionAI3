@@ -218,7 +218,7 @@ fun ChatScreen(viewModel: ChatViewModel) {
                                         )
                                     },
                                     onClick = {
-                                        viewModel.toggleTTS(!viewModel.isTTSEnabled())
+                                        viewModel.toggleTTS()
                                         showMenu = false
                                     }
                                 )

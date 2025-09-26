@@ -200,14 +200,29 @@ class SimpleSpeechToTextService(private val context: Context) {
         _partialResults.value = ""
     }
 
-    fun destroy() {
-        speechRecognizer?.destroy()
-        speechRecognizer = null
-        isListening = false
-        _speechState.value = SpeechState.IDLE
+    fun cancelVoiceInput() {
+        cancelListening()
+    }
+
+    fun stopVoiceInput() {
+        stopListening()
+    }
+
+    fun release() {
+        try {
+            speechRecognizer?.destroy()
+            speechRecognizer = null
+            isListening = false
+            _speechState.value = SpeechState.IDLE
+            _recognizedText.value = ""
+            _partialResults.value = ""
+            _error.value = null
+        } catch (e: Exception) {
+            Log.e(TAG, "Error releasing speech recognizer", e)
+        }
     }
 
     companion object {
-        private const val TAG = "SimpleSpeechToText"
+        private const val TAG = "SimpleSpeechToTextService"
     }
 }

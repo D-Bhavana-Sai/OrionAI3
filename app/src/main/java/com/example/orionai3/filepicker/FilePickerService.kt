@@ -412,11 +412,33 @@ class FilePickerService(private val context: Context) {
     }
 
     /**
-     * Remove a selected file (by URI) from the selection list. Does not delete stored file
-     * from local cache/cloud here – that would require fileId mapping.
+     * Open file picker activity
      */
-    fun removeFile(uri: Uri) {
-        _selectedFiles.value = _selectedFiles.value.filterNot { it.uri == uri }
+    fun openFilePicker() {
+        // This method is called by ChatViewModel but should be handled by MainActivity
+        // The implementation will be in MainActivity using activity result launcher
+        Log.d(TAG, "File picker requested - should be handled by MainActivity")
+    }
+
+    /**
+     * Clear file picker error
+     */
+    fun clearFilePickerError() {
+        _error.value = null
+    }
+
+    /**
+     * Check if there are selected files
+     */
+    fun hasSelectedFiles(): Boolean {
+        return _selectedFiles.value.isNotEmpty()
+    }
+
+    /**
+     * Process multiple files from URIs
+     */
+    suspend fun processMultipleFiles(uris: List<Uri>) {
+        processSelectedFiles(uris)
     }
 
     /**
@@ -424,6 +446,19 @@ class FilePickerService(private val context: Context) {
      */
     fun clearFiles() {
         _selectedFiles.value = emptyList()
+        _error.value = null
+        _uploadProgress.value = emptyMap()
+        Log.d(TAG, "Cleared all selected files")
+    }
+
+    /**
+     * Remove specific file by URI
+     */
+    fun removeFile(uri: Uri) {
+        val currentFiles = _selectedFiles.value.toMutableList()
+        currentFiles.removeAll { it.uri == uri }
+        _selectedFiles.value = currentFiles
+        Log.d(TAG, "Removed file: $uri")
     }
 
     /**

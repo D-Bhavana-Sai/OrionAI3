@@ -92,6 +92,15 @@ dependencies {
     // Gson for file metadata serialization
     implementation("com.google.code.gson:gson:2.10.1")
 
+    // ML Kit on-device Image Labeling (fallback when network is unavailable)
+    implementation("com.google.mlkit:image-labeling:17.0.8")
+
+    // ML Kit text recognition for OCR functionality
+    implementation("com.google.mlkit:text-recognition:16.0.0")
+
+    // ML Kit vision common components (required for proper functioning)
+    implementation("com.google.mlkit:vision-common:17.3.0")
+
     testImplementation("junit:junit:4.13.2")
     androidTestImplementation("androidx.test.ext:junit:1.1.5")
     androidTestImplementation("androidx.test.espresso:espresso-core:3.5.1")
